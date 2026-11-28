@@ -11,7 +11,8 @@ import requests
 from flask import Flask, jsonify, request, Response
 from flask_cors import CORS
 
-from app import supabase_client as sb
+# Certifique-se de que o caminho de importação do supabase_client está correto
+from app import supabase_client as sb 
 
 app = Flask(__name__)
 CORS(app)
@@ -28,7 +29,7 @@ BASE_HEADERS = {
     "Accept-Language": "pt-BR,pt;q=0.9",
 }
 
-CACHE_TTL = 600  # 10 minutos
+CACHE_TTL = 15  # Reduzido para 15 segundos para testes
 
 
 # ============ HELPERS ============
@@ -88,7 +89,7 @@ def buscar_servidores(tipo, id_, season=None, episode=None):
 def extrair_m3u8(embed_url):
     """
     Extrai M3U8 de multiplos servidores:
-    - WatchPlay (v1.watchplay.shop)
+    - WatchPlay (v1.watchplay.shop / v2.watchplay.shop)
     - VIP Player (embedplayer2.xyz / embedplayer1.xyz)
 
     Retorna: (m3u8_url, expires_timestamp)
@@ -130,15 +131,25 @@ def extrair_m3u8(embed_url):
         return m3u8, expires_at
 
     # ============ WATCHPLAY (padrao) ============
+    
+    # Força o domínio v2 se o embed vier do v1
+    if "v1.watchplay.shop" in embed_url:
+        embed_url = embed_url.replace("v1.watchplay.shop", "v2.watchplay.shop")
+    
+    # O Referer agora precisa ser do v2 para não ser bloqueado
+    referer_watchplay = "https://v2.watchplay.shop/"
+    
     r = http_get(embed_url, {
-        "Referer": f"{playerflix}/",
+        "Referer": referer_watchplay,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     })
 
-    match = re.search(r'url:\s*["\']([^"\']+\.m3u8[^"\']*)["\']', r.text)
+    # Regex atualizada para capturar a URL com escapes (\/\/)
+    match = re.search(r'url:\s*["\']([^"\']+)["\']', r.text)
     if not match:
         raise Exception("M3U8 nao encontrado no HTML do embed")
 
+    # Limpa as barras invertidas
     m3u8 = match.group(1).replace("\\/", "/")
 
     expires_match = re.search(r'expires=(\d+)', m3u8)
@@ -160,7 +171,9 @@ def home():
             "GET /api/stream/tv/<id>/<s>/<e>            -> serie (auto)",
             "GET /api/servers/movie/<id>                -> lista servidores filme",
             "GET /api/servers/tv/<id>/<s>/<e>           -> lista servidores serie",
-            "GET /api/proxy?url=...                      -> proxy de segmentos",
+            "GET /api/proxy?url=...                      -> proxy padrão (WatchPlay)",
+            "GET /api/proxy/vip?url=...                  -> proxy exclusivo VIP Player",
+            "GET /api/teste-bloqueio                     -> teste de bloqueio de IP",
         ]
     })
 
@@ -301,8 +314,7 @@ def _extrair_stream(tipo, id_, season=None, episode=None):
         ttl_final = CACHE_TTL
         if expires_at:
             segundos_restantes = expires_at - int(time.time())
-            ttl_final = max(60, min(CACHE_TTL, segundos_restantes - 60))
-            print(f"[INFO] TTL ajustado: {ttl_final}s")
+            ttl_final = max(5, min(CACHE_TTL, segundos_restantes - 60)) # min de 5s
 
         try:
             sb.cache_set(cache_key, resultado, ttl_seconds=ttl_final)
@@ -323,9 +335,11 @@ def proxy():
         return "Faltando parametro ?url=", 400
 
     try:
+        # Headers específicos para o WatchPlay
         extra_headers = {
-            "Referer": referer,
-            "Origin": referer.rsplit("/", 1)[0] if referer else "https://v2.watchplay.shop",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Referer": "https://v2.watchplay.shop/",  # Forçado
+            "Origin": "https://v2.watchplay.shop",    # Forçado
             "Accept": "*/*",
             "Accept-Language": "pt-BR,pt;q=0.9",
             "Sec-Fetch-Dest": "empty",
@@ -333,32 +347,25 @@ def proxy():
             "Sec-Fetch-Site": "cross-site",
         }
 
-        r = http_get(url, extra_headers, timeout=30)
+        r = http_get(url, extra_headers, timeout=20)
         content_type = r.headers.get("Content-Type", "application/octet-stream")
-
-        # Detecta M3U8 pelo CONTEUDO (nao apenas pela URL)
         is_m3u8 = "#EXTM3U" in r.text[:300] or ".m3u8" in url
 
         if is_m3u8:
-            # Host do backend com HTTPS forcado
             host = request.host_url.rstrip("/")
             if "onrender.com" in host and host.startswith("http://"):
                 host = host.replace("http://", "https://")
 
-            # Parse da URL pra resolver paths absolutos
             parsed = urllib.parse.urlparse(url)
             base_dir = url.rsplit("/", 1)[0] if "/" in url else url
 
             def resolver(rel):
-                """Resolve URL conforme spec HLS."""
                 if rel.startswith(("http://", "https://")):
                     return rel
                 if rel.startswith("//"):
                     return f"{parsed.scheme}:{rel}"
                 if rel.startswith("/"):
-                    # Absoluto desde a raiz do dominio
                     return f"{parsed.scheme}://{parsed.netloc}{rel}"
-                # Relativo ao diretorio do arquivo
                 return f"{base_dir}/{rel}"
 
             def proxify(u):
@@ -369,24 +376,17 @@ def proxy():
             linhas = []
             for linha in r.text.splitlines():
                 linha_stripped = linha.strip()
-
                 if not linha_stripped:
                     linhas.append(linha)
                     continue
-
-                # Linha com URI="..." (ex: #EXT-X-MEDIA, #EXT-X-MAP)
                 if 'URI="' in linha_stripped:
                     def repl_uri(m):
                         return f'URI="{proxify(resolver(m.group(1)))}"'
                     linhas.append(re.sub(r'URI="([^"]+)"', repl_uri, linha))
                     continue
-
-                # Comentario normal
                 if linha_stripped.startswith("#"):
                     linhas.append(linha)
                     continue
-
-                # URL de segmento ou playlist
                 linhas.append(proxify(resolver(linha_stripped)))
 
             return Response(
@@ -396,6 +396,118 @@ def proxy():
 
         return Response(r.content, content_type=content_type)
 
+    except Exception as e:
+        return jsonify({"erro_proxy": str(e), "url_tentada": url}), 500
+
+
+# ============ NOVO PROXY EXCLUSIVO VIP PLAYER ============
+
+@app.route("/api/proxy/vip")
+def proxy_vip():
+    url = request.args.get("url")
+    referer = request.args.get("referer", "https://embedplayer2.xyz/")
+    if not url:
+        return "Faltando parametro ?url=", 400
+
+    try:
+        # Headers específicos para o VIP Player
+        extra_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Referer": referer, # Usa o referer que o HTML mandou
+            "Origin": referer.rsplit("/", 1)[0] if referer else "https://embedplayer2.xyz",
+            "Accept": "*/*",
+            "Accept-Language": "pt-BR,pt;q=0.9",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "cross-site",
+        }
+
+        r = http_get(url, extra_headers, timeout=15)
+        content_type = r.headers.get("Content-Type", "application/octet-stream")
+        is_m3u8 = "#EXTM3U" in r.text[:300] or ".m3u8" in url
+
+        if is_m3u8:
+            host = request.host_url.rstrip("/")
+            if "onrender.com" in host and host.startswith("http://"):
+                host = host.replace("http://", "https://")
+
+            parsed = urllib.parse.urlparse(url)
+            base_dir = url.rsplit("/", 1)[0] if "/" in url else url
+
+            def resolver(rel):
+                if rel.startswith(("http://", "https://")):
+                    return rel
+                if rel.startswith("//"):
+                    return f"{parsed.scheme}:{rel}"
+                if rel.startswith("/"):
+                    return f"{parsed.scheme}://{parsed.netloc}{rel}"
+                return f"{base_dir}/{rel}"
+
+            def proxify(u):
+                enc = urllib.parse.quote(u, safe='')
+                ref = urllib.parse.quote(referer, safe='')
+                # Aponta para a nova rota VIP
+                return f"{host}/api/proxy/vip?url={enc}&referer={ref}"
+
+            linhas = []
+            for linha in r.text.splitlines():
+                linha_stripped = linha.strip()
+                if not linha_stripped:
+                    linhas.append(linha)
+                    continue
+                if 'URI="' in linha_stripped:
+                    def repl_uri(m):
+                        return f'URI="{proxify(resolver(m.group(1)))}"'
+                    linhas.append(re.sub(r'URI="([^"]+)"', repl_uri, linha))
+                    continue
+                if linha_stripped.startswith("#"):
+                    linhas.append(linha)
+                    continue
+                linhas.append(proxify(resolver(linha_stripped)))
+
+            return Response(
+                "\n".join(linhas),
+                content_type="application/vnd.apple.mpegurl"
+            )
+
+        return Response(r.content, content_type=content_type)
+
+    except Exception as e:
+        return jsonify({"erro_proxy_vip": str(e), "url_tentada": url}), 500
+
+
+# ============ NOVO ENDPOINT DE TESTE ============
+
+@app.route("/api/teste-bloqueio")
+def teste_bloqueio():
+    try:
+        headers_page = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Referer': 'https://v2.watchplay.shop/'
+        }
+        r_page = requests.get('https://v2.watchplay.shop/movie/550', headers=headers_page, timeout=10)
+        m = re.search(r'url:\s*["\']([^"\']+)["\']', r_page.text)
+        
+        if not m:
+            return jsonify({"erro": "Não achou o M3U8 no HTML"}), 500
+            
+        m3u8_url = m.group(1).replace('\\/', '/')
+        
+        headers_video = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Referer': 'https://v2.watchplay.shop/',
+            'Origin': 'https://v2.watchplay.shop'
+        }
+        
+        r_video = requests.get(m3u8_url, headers=headers_video, timeout=10)
+        
+        return jsonify({
+            "link_extraido": m3u8_url,
+            "status_do_video": r_video.status_code,
+            "motivo": "Se status 403, o Vercel está bloqueado pelo Cloudflare. Se status 200, o link está acessível.",
+            "preview_resposta": r_video.text[:200] if r_video.status_code != 200 else "OK"
+        })
+        
     except Exception as e:
         return jsonify({"erro": str(e)}), 500
 
